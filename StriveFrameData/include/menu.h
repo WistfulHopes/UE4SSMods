@@ -51,10 +51,11 @@ public:
   bool delimEnabled() const;
   bool cancelEnabled() const;
   bool dashEnabled() const;
-  int pauseType() const;
   int delayAmount() const;
   int loadDelayFrames() const;
   bool crossupEnabled() const;
+  bool saveStatesEnabled() const;
+  bool takeoverEnabled() const;
 
   CurrentOptions getScheme() const;
 };

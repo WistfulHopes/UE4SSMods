@@ -422,24 +422,26 @@ private:
     bool buttonStates[BUTTON_COUNT] = {};
 } keybindings;
 
+// Pauses the battle by not running its update. The rest of the game keeps running, so the window
+// stays responsive and the mod's menu still works. Waiting for a key inside the update instead
+// stalls the game's main thread, which the OS reports as the game having stopped responding.
 class PauseManager
 {
     bool isPaused = false;
     bool shouldAdvance = false;
 
 public:
-    bool advancing() const
-    {
-        return isPaused && shouldAdvance;
-    }
-
-    bool cinematicShouldAdvance()
+    // Whether this frame's battle update should be skipped
+    bool frozen() const
     {
         return isPaused && !shouldAdvance;
     }
 
-    void updateBinds()
+    void checkPause()
     {
+        // A frame was let through by the last call
+        shouldAdvance = false;
+
         if (keybindings.getButtonState(keybindings.PAUSE_BUTTON))
         {
             keybindings.resetButton(keybindings.PAUSE_BUTTON);
@@ -449,27 +451,7 @@ public:
         if (keybindings.getButtonState(keybindings.ADVANCE_BUTTON))
         {
             keybindings.resetButton(keybindings.ADVANCE_BUTTON);
-            shouldAdvance = true;
-        }
-    }
-
-    void checkPause()
-    {
-        if (advancing())
-        {
-            shouldAdvance = false;
-            return;
-        }
-
-        updateBinds();
-
-        if (ModMenu::instance().pauseType() == 0)
-        {
-            while (isPaused && !shouldAdvance)
-            {
-                keybindings.checkBinds(true);
-                updateBinds();
-            }
+            shouldAdvance = isPaused;
         }
     }
 
@@ -674,6 +656,18 @@ public:
             engine->GameFrame = 0;
         }
 
+        if (!ModMenu::instance().takeoverEnabled())
+        {
+            // Hand control back if it was turned off while controlling a player
+            if (analyzer)
+            {
+                analyzer = nullptr;
+                key_mapping.restore();
+            }
+            keybindings.resetButton(keybindings.TAKEOVER_P1_BUTTON);
+            keybindings.resetButton(keybindings.TAKEOVER_P2_BUTTON);
+        }
+
         if (keybindings.getButtonState(keybindings.TAKEOVER_P1_BUTTON))
         {
             keybindings.resetButton(keybindings.TAKEOVER_P1_BUTTON);
@@ -809,7 +803,6 @@ void hook_AHUDPostRender(void* hud)
         if (menu.barEnabled()) the_bar.draw();
     }
 
-    if (pause_manager.advancing()) return;
     orig_AHUDPostRender(hud);
 }
 
@@ -821,7 +814,6 @@ void hook_ACamUpdateCamera(void* cam, float DeltaTime)
         return;
     }
 
-    if (pause_manager.advancing()) return;
     orig_ACamUpdateCamera(cam, DeltaTime);
 }
 
@@ -839,9 +831,6 @@ void hook_UpdateBattle(AREDGameState_Battle* GameState, float DeltaTime)
 
     if (game_state.checkModeReplay()) replay_manager.update();
 
-    if (ModMenu::instance().pauseType() == 0 && pause_manager.advancing()) return;
-    if (ModMenu::instance().pauseType() == 1 && pause_manager.cinematicShouldAdvance()) return;
-
     ModMenu::instance().update(PressedKeys{
         keybindings.getButtonState(keybindings.TOGGLE_FRAMEBAR_BUTTON),
         keybindings.getButtonState(keybindings.TOGGLE_HITBOX_BUTTON),
@@ -852,6 +841,8 @@ void hook_UpdateBattle(AREDGameState_Battle* GameState, float DeltaTime)
         keybindings.getButtonState(keybindings.MENU_LEFT_BUTTON)
     });
     keybindings.resetButtons();
+
+    if (pause_manager.frozen()) return;
 
     if (save_state.freeze_frames > 0)
     {
@@ -902,7 +893,7 @@ void hook_UpdateSystem(uintptr_t System)
 {
     orig_UpdateSystem(System);
     system_red = (AASystemRED*)System;
-    key_mapping.systemFrame(save_state.freeze_frames > 0 || pause_manager.cinematicShouldAdvance());
+    key_mapping.systemFrame(save_state.freeze_frames > 0 || pause_manager.frozen());
 }
 
 void hook_SetKeyMappingToMenu(bool bForce, bool bFlagOnly)
@@ -937,6 +928,13 @@ void hook_UpdateOnPreTick(AREDGameState_Battle* pThis, float DeltaSeconds)
     if (game_state.checkMode())
     {
         const bool is_replay = game_state.checkModeReplay();
+
+        if (!ModMenu::instance().saveStatesEnabled())
+        {
+            keybindings.resetButton(keybindings.TOGGLE_SAVE_BUTTON);
+            keybindings.resetButton(keybindings.TOGGLE_LOAD_BUTTON);
+            replay_manager.loadState = false;
+        }
 
         if (keybindings.getButtonState(keybindings.TOGGLE_SAVE_BUTTON))
         {
