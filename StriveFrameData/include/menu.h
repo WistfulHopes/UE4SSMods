@@ -53,6 +53,7 @@ public:
   bool dashEnabled() const;
   int pauseType() const;
   int delayAmount() const;
+  int loadDelayFrames() const;
   bool crossupEnabled() const;
 
   CurrentOptions getScheme() const;

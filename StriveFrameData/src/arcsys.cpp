@@ -57,6 +57,8 @@ AREDGameState_Battle* getGameState() {
     Class = RC::UObjectGlobals::StaticFindObject<RC::UClass*>(nullptr, nullptr, STR("/Script/RED.REDGameState_Battle"));
   }
 
+  if (Class == nullptr || UWorld::GWorld == nullptr || *UWorld::GWorld == nullptr) return nullptr;
+
   auto GameState = reinterpret_cast<AREDGameState_Battle*>((*UWorld::GWorld)->GameState);
 
   if (GameState == nullptr || !GameState->IsA(Class)) return nullptr;

@@ -113,7 +113,13 @@ namespace Settings {
       0
   };
 
-  std::array<SettingsEntry *, 9> settings = {
+  SettingsEntry LOAD_DELAY = SettingsEntry{
+      OptionData{L"Load State Delay: ", 5, {L"<     None    >", L"<     0.5s    >", L"<      1s     >", L"<      2s     >", L"<      3s     >"}},
+      "load_delay",
+      0
+  };
+
+  std::array<SettingsEntry *, 10> settings = {
       &FRAMEBAR,
       &HITBOXES,
       &FADE,
@@ -124,6 +130,7 @@ namespace Settings {
       &PAUSE_TYPE,
       &DELAY_AMOUNT,
       &CROSSUP_ENABABLED,
+      &LOAD_DELAY,
   };
 
   const std::filesystem::path WORKING_DIRECTORY = UE4SSProgram::get_program().get_working_directory();
@@ -171,6 +178,7 @@ namespace Settings {
         continue;
       }
 
+      if (val < 0 || val >= settings[index]->display.count) continue;
       settings[index]->value = val;
     }
 
@@ -370,6 +378,9 @@ int ModMenu::pauseType() const { return Settings::PAUSE_TYPE.value; }
 
 const int delayAmounts [4] = {0, 20, 30, 60};
 int ModMenu::delayAmount() const { return delayAmounts[Settings::DELAY_AMOUNT.value]; }
+
+const int loadDelayAmounts[5] = {0, 30, 60, 120, 180};
+int ModMenu::loadDelayFrames() const { return loadDelayAmounts[Settings::LOAD_DELAY.value]; }
 
 CurrentOptions ModMenu::getScheme() const {
   return CurrentOptions{color_palettes[Settings::COLOR_SCHEME.value], fadeEnabled(), delimEnabled(), cancelEnabled(), crossupEnabled()};
