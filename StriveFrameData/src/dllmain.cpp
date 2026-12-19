@@ -549,7 +549,10 @@ class KeyMapping
     int idle_frames = 0;
 
 public:
-    RECFLG_ENUM convert(PAD_ID pad, GAMEKEY_FLAG keys)
+    // Takes the buttons held on each pad. Which pad the keyboard or a controller ends up as depends
+    // on what is connected, and only one of them is the main one, so all of them are read. Each
+    // has its own bindings.
+    RECFLG_ENUM convert(const uint32_t keys[PAD_ID_MAX])
     {
         idle_frames = 0;
         const bool flag = *is_battle_key_mapping;
@@ -561,10 +564,17 @@ public:
         }
         else if (!flag) orig_SetKeyMappingToBattle(false, true);
 
-        const auto result = orig_GameKeyToRecFlag(pad, keys, false);
+        uint16_t result = 0;
+        for (int pad = 0; pad < PAD_ID_MAX; pad++)
+        {
+            if (keys[pad]) result |= orig_GameKeyToRecFlag(static_cast<PAD_ID>(pad), static_cast<GAMEKEY_FLAG>(keys[pad]), false);
+        }
+        // Two devices can hold opposite directions
+        if ((result & (RECFLG_flgU | RECFLG_flgD)) == (RECFLG_flgU | RECFLG_flgD)) result &= ~(RECFLG_flgU | RECFLG_flgD);
+        if ((result & (RECFLG_flgL | RECFLG_flgR)) == (RECFLG_flgL | RECFLG_flgR)) result &= ~(RECFLG_flgL | RECFLG_flgR);
 
         if (!flag) orig_SetKeyMappingToMenu(false, true);
-        return result;
+        return static_cast<RECFLG_ENUM>(result);
     }
 
     void restore()
@@ -644,6 +654,25 @@ public:
         }
     }
 
+    static bool isMatchOver(const asw_engine* engine)
+    {
+        for (int i = 0; i < 2; i++)
+        {
+            const auto* player = engine->players[i].entity;
+            if (!player) continue;
+            switch (player->cur_cmn_action_id)
+            {
+            case ID_CmnActMatchWin:
+            case ID_CmnActResultWin:
+            case ID_CmnActResultLose:
+                return true;
+            default:
+                break;
+            }
+        }
+        return false;
+    }
+
     void update()
     {
         auto* state = asw_state::get();
@@ -652,13 +681,16 @@ public:
 
         if (state->RoundCount != roundCount)
         {
+            // Going back to an earlier round is a new match, such as "Replay Again"
+            if (state->RoundCount < roundCount) reset();
             roundCount = state->RoundCount;
             engine->GameFrame = 0;
         }
 
-        if (!ModMenu::instance().takeoverEnabled())
+        // Hand control back if takeover was turned off, or once the match is decided: inputs are
+        // still read during the win pose, with the game's own menu for what to do next on top.
+        if (!ModMenu::instance().takeoverEnabled() || isMatchOver(engine))
         {
-            // Hand control back if it was turned off while controlling a player
             if (analyzer)
             {
                 analyzer = nullptr;
@@ -779,8 +811,12 @@ void hook_MatchStart(AREDGameState_Battle* GameState)
     game_state.roundActive = false;
     pause_manager.reset();
     tracker.reset();
-    replay_manager.reset();
     save_state.reset();
+
+    // This also runs between rounds, where the round count has already gone up. Keep control of
+    // the player and the saved state then, they're only reset for a new match.
+    const auto* state = asw_state::get();
+    if (!state || state->RoundCount < 2) replay_manager.reset();
     
     DrawTool::instance().matchStart();
     
@@ -878,15 +914,26 @@ void hook_UpdateBattleInput(asw_inputs* Analyzer, RECFLG_ENUM recFlag)
         return;
     }
 
-    const auto pad = game_state.getMainQuadrant();
-    if (!system_red || pad >= PAD_ID_MAX || !system_red->m_BattleKey[pad])
+    uint32_t keys[PAD_ID_MAX]{};
+    bool has_pad = false;
+    if (system_red)
+    {
+        for (int pad = 0; pad < PAD_ID_MAX; pad++)
+        {
+            if (const auto* controller = system_red->m_BattleKey[pad])
+            {
+                keys[pad] = controller->m_PureKey;
+                has_pad = true;
+            }
+        }
+    }
+    if (!has_pad)
     {
         orig_UpdateBattleInput(Analyzer, recFlag);
         return;
     }
 
-    const auto gameKeyFlag = static_cast<GAMEKEY_FLAG>(system_red->m_BattleKey[pad]->m_PureKey);
-    orig_UpdateBattleInput(Analyzer, key_mapping.convert(pad, gameKeyFlag));
+    orig_UpdateBattleInput(Analyzer, key_mapping.convert(keys));
 }
 
 void hook_UpdateSystem(uintptr_t System)
