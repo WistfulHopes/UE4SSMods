@@ -1,5 +1,7 @@
 #pragma once
 
+#include <cstddef>
+
 template<size_t N>
 class bitmask {
 	unsigned int words[(N + 31) / 32];

@@ -1,4 +1,7 @@
 #include <algorithm>
+#include <memory>
+#include <stdexcept>
+#include <vector>
 #include <polyhook2/Detour/x64Detour.hpp>
 
 #include "arcsys.h"
@@ -121,6 +124,8 @@ public:
 class BattleReplayManager
 {
 public:
+    FIELD(0x0, bool, m_Paused);
+    FIELD(0x1, bool, m_StepFrame);
     FIELD(0x5, bool, m_NextSeq);
     FIELD(0x6, bool, m_ChangeSeqDisable);
     FIELD(0x7, bool, m_PrevSeq);
@@ -163,6 +168,10 @@ using funcSaveBackup_t = void (*)(asw_rollback*);
 using funcRollback_t = void (*)(asw_rollback*);
 using funcGetReplayManager_t = uintptr_t (*)();
 using funcUpdateOnPreTick_t = void (*)(AREDGameState_Battle*, float);
+using funcPreRollback_t = void (*)(asw_engine*);
+using funcClearRolledBack_t = void (*)(asw_rollback*);
+// (bForce, bFlagOnly). Does nothing if the mapping is already active, unless forced.
+using funcSetKeyMapping_t = void (*)(bool, bool);
 
 // Hooks
 void hook_AHUDPostRender(void*);
@@ -230,8 +239,13 @@ funcUpdateReplay_t orig_UpdateReplay;
 funcSaveBackup_t orig_SaveBackup;
 funcRollback_t orig_Rollback;
 funcGetReplayManager_t orig_GetReplayManager;
-uintptr_t orig_GetNowKeyMappingBattle;
 funcUpdateOnPreTick_t orig_UpdateOnPreTick;
+funcPreRollback_t orig_PreRollback;
+funcClearRolledBack_t orig_ClearRolledBackParticles;
+funcClearRolledBack_t orig_ClearRolledBackPawns;
+funcSetKeyMapping_t orig_SetKeyMappingToBattle;
+funcSetKeyMapping_t orig_SetKeyMappingToMenu;
+const bool* is_battle_key_mapping; // set by the two functions above
 
 // State Data
 UE4SSProgram* Program;
@@ -282,6 +296,7 @@ public:
     {
         resetting = false;
         auto* events = asw_events::get();
+        if (!events) return;
         auto count = events->event_count;
         count = std::min<unsigned long>(count, 10);
         for (unsigned int idx = 0; idx < count; ++idx)
@@ -407,24 +422,26 @@ private:
     bool buttonStates[BUTTON_COUNT] = {};
 } keybindings;
 
+// Pauses the battle by not running its update. The rest of the game keeps running, so the window
+// stays responsive and the mod's menu still works. Waiting for a key inside the update instead
+// stalls the game's main thread, which the OS reports as the game having stopped responding.
 class PauseManager
 {
     bool isPaused = false;
     bool shouldAdvance = false;
 
 public:
-    bool advancing() const
-    {
-        return isPaused && shouldAdvance;
-    }
-
-    bool cinematicShouldAdvance()
+    // Whether this frame's battle update should be skipped
+    bool frozen() const
     {
         return isPaused && !shouldAdvance;
     }
 
-    void updateBinds()
+    void checkPause()
     {
+        // A frame was let through by the last call
+        shouldAdvance = false;
+
         if (keybindings.getButtonState(keybindings.PAUSE_BUTTON))
         {
             keybindings.resetButton(keybindings.PAUSE_BUTTON);
@@ -434,27 +451,7 @@ public:
         if (keybindings.getButtonState(keybindings.ADVANCE_BUTTON))
         {
             keybindings.resetButton(keybindings.ADVANCE_BUTTON);
-            shouldAdvance = true;
-        }
-    }
-
-    void checkPause()
-    {
-        if (advancing())
-        {
-            shouldAdvance = false;
-            return;
-        }
-
-        updateBinds();
-
-        if (ModMenu::instance().pauseType() == 0)
-        {
-            while (isPaused && !shouldAdvance)
-            {
-                keybindings.checkBinds(true);
-                updateBinds();
-            }
+            shouldAdvance = isPaused;
         }
     }
 
@@ -464,6 +461,146 @@ public:
         shouldAdvance = false;
     }
 } pause_manager;
+
+// Save states, built on the game's own rollback.
+//
+// The game keeps MaxBackupFrame snapshots in a ring. SaveBackup advances the index and then
+// writes, Rollback restores the snapshot RollbackFrame slots behind the index. The last slot
+// is used here, as offline modes don't otherwise save snapshots.
+class SaveState
+{
+    int rollback_depth = 0;
+
+    static int slot(const asw_rollback* rollback) { return rollback->MaxBackupFrame - 1; }
+
+public:
+    // Frames to freeze the battle for after loading
+    int freeze_frames = 0;
+
+    bool save() const
+    {
+        auto* rollback = asw_rollback::get();
+        if (!rollback || rollback->MaxBackupFrame < 2) return false;
+
+        rollback->CurrentBackupDataIndex = slot(rollback) - 1;
+        orig_SaveBackup(rollback);
+        return true;
+    }
+
+    bool load()
+    {
+        auto* rollback = asw_rollback::get();
+        auto* engine = asw_engine::get();
+        if (!rollback || !engine || rollback->MaxBackupFrame < 2) return false;
+
+        const auto& backup = rollback->BackupData.GetData()[slot(rollback)];
+        if (!backup.bSet) return false;
+
+        // GameFrame restarts every round, so it can be behind the state being loaded. Nothing on
+        // screen is older than the round in that case.
+        const int now = engine->GameFrame;
+        const int saved = backup.saved_game_frame();
+        rollback_depth = std::max(1, now >= saved ? now - saved : now);
+
+        // One slot behind index 0 is the last slot
+        rollback->CurrentBackupDataIndex = 0;
+        rollback->RollbackFrame = 1;
+        rollback->TotalRollbackFrames = 0;
+        orig_Rollback(rollback);
+        rollback->RollbackFrame = 0;
+        rollback->TotalRollbackFrames = 0;
+        rollback_depth = 0;
+
+        // Rollback sets aside everything spawned since the snapshot, for the same objects to pick
+        // up again as the undone frames are simulated. The game discards what's left over after,
+        // but only online. Here those frames never happen, and a pawn left pointing to an object
+        // that no longer exists crashes the game the next time it's animated.
+        orig_ClearRolledBackParticles(rollback);
+        orig_ClearRolledBackPawns(rollback);
+
+        freeze_frames = ModMenu::instance().loadDelayFrames();
+        return true;
+    }
+
+    // Runs inside Rollback, once it has used RollbackFrame to pick a slot.
+    //
+    // From here on, the game uses RollbackFrame as the number of frames being undone, to find
+    // the particles and pawns spawned since the snapshot. Left at 1, the ones spawned between saving
+    // and loading would be kept and attached to whichever object now occupies their owner's slot.
+    void preRollback()
+    {
+        if (rollback_depth <= 0) return;
+        if (auto* rollback = asw_rollback::get()) rollback->RollbackFrame = rollback_depth;
+    }
+
+    void reset() { freeze_frames = 0; }
+} save_state;
+
+// Switches the keyboard to the player's battle bindings while they control a replay, which
+// otherwise runs with the menu ones.
+//
+// The mapping is two things: a table translating keyboard keys to buttons, and a flag for which
+// bindings to read those buttons with. Both have to match or buttons get mixed up. Rebuilding the
+// table also releases every held key, so it has to be done once and not whenever the flag is off:
+// the game flips just the flag on and off all the time to draw key icons.
+class KeyMapping
+{
+    bool battle_table = false;
+    int idle_frames = 0;
+
+public:
+    // Takes the buttons held on each pad. Which pad the keyboard or a controller ends up as depends
+    // on what is connected, and only one of them is the main one, so all of them are read. Each
+    // has its own bindings.
+    RECFLG_ENUM convert(const uint32_t keys[PAD_ID_MAX])
+    {
+        idle_frames = 0;
+        const bool flag = *is_battle_key_mapping;
+
+        if (!battle_table)
+        {
+            battle_table = true;
+            orig_SetKeyMappingToBattle(true, false);
+        }
+        else if (!flag) orig_SetKeyMappingToBattle(false, true);
+
+        uint16_t result = 0;
+        for (int pad = 0; pad < PAD_ID_MAX; pad++)
+        {
+            if (keys[pad]) result |= orig_GameKeyToRecFlag(static_cast<PAD_ID>(pad), static_cast<GAMEKEY_FLAG>(keys[pad]), false);
+        }
+        // Two devices can hold opposite directions
+        if ((result & (RECFLG_flgU | RECFLG_flgD)) == (RECFLG_flgU | RECFLG_flgD)) result &= ~(RECFLG_flgU | RECFLG_flgD);
+        if ((result & (RECFLG_flgL | RECFLG_flgR)) == (RECFLG_flgL | RECFLG_flgR)) result &= ~(RECFLG_flgL | RECFLG_flgR);
+
+        if (!flag) orig_SetKeyMappingToMenu(false, true);
+        return static_cast<RECFLG_ENUM>(result);
+    }
+
+    void restore()
+    {
+        if (!battle_table) return;
+        battle_table = false;
+        orig_SetKeyMappingToMenu(true, false);
+    }
+
+    void onSetToMenu(bool force, bool flag_only)
+    {
+        if (!flag_only && battle_table)
+        {
+            // Replays ask for the menu mapping every frame, which would normally do nothing
+            if (!force) return;
+            battle_table = false;
+        }
+        orig_SetKeyMappingToMenu(force, flag_only);
+    }
+
+    // Gives the pause menu its own bindings back, as the battle stops reading inputs during it
+    void systemFrame(bool frozen_by_mod)
+    {
+        if (battle_table && !frozen_by_mod && ++idle_frames > 5) restore();
+    }
+} key_mapping;
 
 class ReplayManager
 {
@@ -508,10 +645,8 @@ public:
     
     void saveBackup()
     {
-        if (isTakeover)
-        {
-            reset();
-        }
+        // Also hands control back to the replay
+        reset();
         isTakeover = true;
         for (int i = 0; i < 6; i++)
         {
@@ -519,41 +654,62 @@ public:
         }
     }
 
+    static bool isMatchOver(const asw_engine* engine)
+    {
+        for (int i = 0; i < 2; i++)
+        {
+            const auto* player = engine->players[i].entity;
+            if (!player) continue;
+            switch (player->cur_cmn_action_id)
+            {
+            case ID_CmnActMatchWin:
+            case ID_CmnActResultWin:
+            case ID_CmnActResultLose:
+                return true;
+            default:
+                break;
+            }
+        }
+        return false;
+    }
+
     void update()
     {
-        if (asw_state::get()->RoundCount != roundCount)
+        auto* state = asw_state::get();
+        auto* engine = asw_engine::get();
+        if (!state || !engine) return;
+
+        if (state->RoundCount != roundCount)
         {
-            roundCount = asw_state::get()->RoundCount;
-            asw_engine::get()->GameFrame = 0;
+            // Going back to an earlier round is a new match, such as "Replay Again"
+            if (state->RoundCount < roundCount) reset();
+            roundCount = state->RoundCount;
+            engine->GameFrame = 0;
         }
 
-        if (keybindings.getButtonState(keybindings.TOGGLE_SAVE_BUTTON))
+        // Hand control back if takeover was turned off, or once the match is decided: inputs are
+        // still read during the win pose, with the game's own menu for what to do next on top.
+        if (!ModMenu::instance().takeoverEnabled() || isMatchOver(engine))
         {
-            keybindings.resetButton(keybindings.TOGGLE_SAVE_BUTTON);
-            if (isTakeover)
+            if (analyzer)
             {
-                reset();
+                analyzer = nullptr;
+                key_mapping.restore();
             }
-            isTakeover = true;
-            auto rollback = asw_rollback::get();
-            rollback->CurrentBackupDataIndex = 18;
-            orig_SaveBackup(rollback);
-            for (int i = 0; i < 6; i++)
-            {
-                replayHead[i] = manager->m_ReplayBuffer[i].m_ReadHead;
-            }
+            keybindings.resetButton(keybindings.TAKEOVER_P1_BUTTON);
+            keybindings.resetButton(keybindings.TAKEOVER_P2_BUTTON);
         }
 
         if (keybindings.getButtonState(keybindings.TAKEOVER_P1_BUTTON))
         {
             keybindings.resetButton(keybindings.TAKEOVER_P1_BUTTON);
-            analyzer = &asw_engine::get()->inputs[0];
+            analyzer = &engine->inputs[0];
         }
 
         if (keybindings.getButtonState(keybindings.TAKEOVER_P2_BUTTON))
         {
             keybindings.resetButton(keybindings.TAKEOVER_P2_BUTTON);
-            analyzer = &asw_engine::get()->inputs[3];
+            analyzer = &engine->inputs[3];
         }
 
         if (keybindings.getButtonState(keybindings.TOGGLE_LOAD_BUTTON))
@@ -566,8 +722,16 @@ public:
         }
     }
 
+    // Loading a state can move between rounds, which shouldn't count as a new round starting
+    void onStateLoaded()
+    {
+        if (const auto* state = asw_state::get()) roundCount = state->RoundCount;
+        restoreReplayHead();
+    }
+
     void reset()
     {
+        key_mapping.restore();
         isTakeover = false;
         loadState = false;
         analyzer = nullptr;
@@ -594,20 +758,16 @@ class UeTracker
 {
     Unreal::AActor* paused = nullptr;
     bool renderingHooked = false;
+    const void** AHUD_vtable = nullptr;
+    const void** ACamera_vtable = nullptr;
 
     void hookFuncs()
     {
         if (renderingHooked) return;
         renderingHooked = true;
 
-        /* HUD Rendering vtable hook*/
-        const auto** AHUD_vtable = (const void**)get_rip_relative(
-            sigscan::get().scan("\x48\x8D\x05\x00\x00\x00\x00\xC6\x83\x18\x03", "xxx????xxxx") + 3);
-        orig_AHUDPostRender = (funcAHUDPostRender_t)vtable_hook(AHUD_vtable, 214, hook_AHUDPostRender);
-
-        const auto** ACamera_vtable = (const void**)get_rip_relative(
-            sigscan::get().scan("\x48\x8D\x05\x00\x00\x00\x00\x48\x89\x07\x48\x8D\x8F\x00\x00\x00\x00\xC7\x87\x00\x00\x00\x00\xFF\xFF\xFF\xFF", "xxx????xxxxxx????xx????xxxx") + 3);
-        orig_ACamUpdateCamera = (funcACamUpdateCamera_t)vtable_hook(ACamera_vtable, 208, hook_ACamUpdateCamera);
+        orig_AHUDPostRender = (funcAHUDPostRender_t)vtable_hook(AHUD_vtable, 214, reinterpret_cast<const void*>(&hook_AHUDPostRender));
+        orig_ACamUpdateCamera = (funcACamUpdateCamera_t)vtable_hook(ACamera_vtable, 208, reinterpret_cast<const void*>(&hook_ACamUpdateCamera));
     }
 
     void findProp()
@@ -616,6 +776,12 @@ class UeTracker
     }
 
 public:
+    void setVtables(uintptr_t hud_lea, uintptr_t camera_lea)
+    {
+        AHUD_vtable = (const void**)get_rip_relative(hud_lea + 3);
+        ACamera_vtable = (const void**)get_rip_relative(camera_lea + 3);
+    }
+
     void reset()
     {
         paused = nullptr;
@@ -645,7 +811,12 @@ void hook_MatchStart(AREDGameState_Battle* GameState)
     game_state.roundActive = false;
     pause_manager.reset();
     tracker.reset();
-    replay_manager.reset();
+    save_state.reset();
+
+    // This also runs between rounds, where the round count has already gone up. Keep control of
+    // the player and the saved state then, they're only reset for a new match.
+    const auto* state = asw_state::get();
+    if (!state || state->RoundCount < 2) replay_manager.reset();
     
     DrawTool::instance().matchStart();
     
@@ -668,7 +839,6 @@ void hook_AHUDPostRender(void* hud)
         if (menu.barEnabled()) the_bar.draw();
     }
 
-    if (pause_manager.advancing()) return;
     orig_AHUDPostRender(hud);
 }
 
@@ -680,7 +850,6 @@ void hook_ACamUpdateCamera(void* cam, float DeltaTime)
         return;
     }
 
-    if (pause_manager.advancing()) return;
     orig_ACamUpdateCamera(cam, DeltaTime);
 }
 
@@ -698,9 +867,6 @@ void hook_UpdateBattle(AREDGameState_Battle* GameState, float DeltaTime)
 
     if (game_state.checkModeReplay()) replay_manager.update();
 
-    if (ModMenu::instance().pauseType() == 0 && pause_manager.advancing()) return;
-    if (ModMenu::instance().pauseType() == 1 && pause_manager.cinematicShouldAdvance()) return;
-
     ModMenu::instance().update(PressedKeys{
         keybindings.getButtonState(keybindings.TOGGLE_FRAMEBAR_BUTTON),
         keybindings.getButtonState(keybindings.TOGGLE_HITBOX_BUTTON),
@@ -711,6 +877,14 @@ void hook_UpdateBattle(AREDGameState_Battle* GameState, float DeltaTime)
         keybindings.getButtonState(keybindings.MENU_LEFT_BUTTON)
     });
     keybindings.resetButtons();
+
+    if (pause_manager.frozen()) return;
+
+    if (save_state.freeze_frames > 0)
+    {
+        --save_state.freeze_frames;
+        return;
+    }
 
     game_state.checkRound();
     if (game_state.resetting)
@@ -740,28 +914,58 @@ void hook_UpdateBattleInput(asw_inputs* Analyzer, RECFLG_ENUM recFlag)
         return;
     }
 
-    auto is_battle = (uint8_t*)(*(uint32_t*)(orig_GetNowKeyMappingBattle + 0x3) + orig_GetNowKeyMappingBattle + 0x7);
-    auto bak = *is_battle;
-    *is_battle = 1;
+    uint32_t keys[PAD_ID_MAX]{};
+    bool has_pad = false;
+    if (system_red)
+    {
+        for (int pad = 0; pad < PAD_ID_MAX; pad++)
+        {
+            if (const auto* controller = system_red->m_BattleKey[pad])
+            {
+                keys[pad] = controller->m_PureKey;
+                has_pad = true;
+            }
+        }
+    }
+    if (!has_pad)
+    {
+        orig_UpdateBattleInput(Analyzer, recFlag);
+        return;
+    }
 
-    auto pad = game_state.getMainQuadrant();
-    auto gameKeyFlag = static_cast<GAMEKEY_FLAG>(system_red->m_BattleKey[pad]->m_PureKey);
-    auto newRecflag = orig_GameKeyToRecFlag(pad, gameKeyFlag, false);
-
-    *is_battle = bak;
-    orig_UpdateBattleInput(Analyzer, newRecflag);
+    orig_UpdateBattleInput(Analyzer, key_mapping.convert(keys));
 }
 
 void hook_UpdateSystem(uintptr_t System)
 {
     orig_UpdateSystem(System);
     system_red = (AASystemRED*)System;
+    key_mapping.systemFrame(save_state.freeze_frames > 0 || pause_manager.frozen());
+}
+
+void hook_SetKeyMappingToMenu(bool bForce, bool bFlagOnly)
+{
+    key_mapping.onSetToMenu(bForce, bFlagOnly);
 }
 
 void hook_UpdateReplay(BattleReplayManager* Manager)
 {
+    // Handles the replay viewer's own hotkeys, which overlap with attack buttons
     if (replay_manager.isAnalyzerSame(nullptr))
+    {
         orig_UpdateReplay(Manager);
+        return;
+    }
+
+    // Nothing else can unpause the replay if it was paused before taking over
+    Manager->m_Paused = false;
+    Manager->m_StepFrame = false;
+}
+
+void hook_PreRollback(asw_engine* Engine)
+{
+    save_state.preRollback();
+    orig_PreRollback(Engine);
 }
 
 void hook_UpdateOnPreTick(AREDGameState_Battle* pThis, float DeltaSeconds)
@@ -770,59 +974,84 @@ void hook_UpdateOnPreTick(AREDGameState_Battle* pThis, float DeltaSeconds)
 
     if (game_state.checkMode())
     {
+        const bool is_replay = game_state.checkModeReplay();
+
+        if (!ModMenu::instance().saveStatesEnabled())
+        {
+            keybindings.resetButton(keybindings.TOGGLE_SAVE_BUTTON);
+            keybindings.resetButton(keybindings.TOGGLE_LOAD_BUTTON);
+            replay_manager.loadState = false;
+        }
+
         if (keybindings.getButtonState(keybindings.TOGGLE_SAVE_BUTTON))
         {
             keybindings.resetButton(keybindings.TOGGLE_SAVE_BUTTON);
-            auto rollback = asw_rollback::get();
-            rollback->CurrentBackupDataIndex = 18;
-            orig_SaveBackup(rollback);
-            
-            if (game_state.checkModeReplay())
-            {
-                replay_manager.saveBackup();
-            }
+            if (save_state.save() && is_replay) replay_manager.saveBackup();
         }
-        if (replay_manager.loadState || (!game_state.checkModeReplay()
-            && keybindings.getButtonState(keybindings.TOGGLE_LOAD_BUTTON)))
+
+        if (replay_manager.loadState
+            || (!is_replay && keybindings.getButtonState(keybindings.TOGGLE_LOAD_BUTTON)))
         {
             keybindings.resetButton(keybindings.TOGGLE_LOAD_BUTTON);
             replay_manager.loadState = false;
-            auto rollback = asw_rollback::get();
-            rollback->CurrentBackupDataIndex = 0;
-            rollback->RollbackFrame = 1;
-            rollback->TotalRollbackFrames = 0;
-            auto backupData = rollback->BackupData[19];
-            orig_Rollback(rollback);
-            rollback->BackupData[19] = backupData;
-            rollback->RollbackFrame = 0;
-            rollback->TotalRollbackFrames = 0;
-            replay_manager.restoreReplayHead();
+            if (save_state.load()) replay_manager.onStateLoaded();
         }
     }
-    
+    else
+    {
+        // Don't let presses from menus or online matches carry over
+        keybindings.resetButtons();
+    }
+
     orig_UpdateOnPreTick(pThis, DeltaSeconds);
 }
+
+// Looks up functions by signature, noting which ones are missing instead of stopping at the first
+class Resolver
+{
+    bool ok = true;
+
+public:
+    uintptr_t find(const CharType* name, const char* sig, const char* mask)
+    {
+        try
+        {
+            return sigscan::get().scan(sig, mask);
+        }
+        catch (const std::exception&)
+        {
+            Output::send<LogLevel::Error>(STR("[Strive Frame Data] Signature not found: {}\n"), name);
+            ok = false;
+            return 0;
+        }
+    }
+
+    bool success() const { return ok; }
+};
 
 /* Mod Definition */
 class StriveFrameData : public CppUserModBase
 {
 public:
-    PLH::x64Detour* UpdateBattle_Detour;
-    PLH::x64Detour* MatchStart_Detour;
-    PLH::x64Detour* UpdateBattleInput_Detour;
-    PLH::x64Detour* UpdateSystem_Detour;
-    PLH::x64Detour* UpdateReplay_Detour;
-    PLH::x64Detour* UpdateOnPreTick_Detour;
+    std::vector<std::unique_ptr<PLH::x64Detour>> detours;
+
+    template <typename T>
+    void hook(uintptr_t address, T callback, T* original)
+    {
+        auto detour = std::make_unique<PLH::x64Detour>(static_cast<uint64_t>(address),
+                                                       reinterpret_cast<uint64_t>(callback),
+                                                       reinterpret_cast<uint64_t*>(original));
+        detour->hook();
+        detours.push_back(std::move(detour));
+    }
 
     StriveFrameData()
         : CppUserModBase()
     {
         ModName = STR("Strive Frame Data");
-        ModVersion = STR("1.05");
+        ModVersion = STR("1.06");
         ModDescription = STR("A tool to display frame advantage.");
         ModAuthors = STR("pbozai, Sevoi");
-        UpdateBattle_Detour = nullptr;
-        MatchStart_Detour = nullptr;
         // Do not change this unless you want to target a UE4SS version
         // other than the one you're currently building with somehow.
         // ModIntendedSDKVersion = STR("2.6");
@@ -842,79 +1071,106 @@ public:
     {
         Program = &UE4SSProgram::get_program();
 
-        const uint64_t UpdateBattle_Addr = sigscan::get().scan(
-            "\x40\x53\x57\x41\x54\x41\x55\x48\x81\xEC\x88\x00\x00\x00", "xxxxxxxxxxxxxx");
-        UpdateBattle_Detour = new PLH::x64Detour(UpdateBattle_Addr, reinterpret_cast<uint64_t>(&hook_UpdateBattle),
-                                                 reinterpret_cast<uint64_t*>(&orig_UpdateBattle));
-        UpdateBattle_Detour->hook();
+        // Find everything before hooking anything. A half initialized mod crashes once a match starts.
+        Resolver resolver;
+        const auto find = [&](auto... args) { return resolver.find(args...); };
 
+        const auto UpdateBattle_Addr = find(STR("UpdateBattle"),
+            "\x40\x53\x57\x41\x54\x41\x55\x48\x81\xEC\x88\x00\x00\x00",
+            "xxxxxxxxxxxxxx");
         // https://github.com/TheLettuceClub/StriveSAMMI/blob/7292cc225bd4de2b389e92b227c1b2793609c4e1/GGSTSammi/src/dllmain.cpp#L435
-        const uint64_t MatchStart_Addr = sigscan::get().scan(
+        const auto MatchStart_Addr = find(STR("MatchStart"),
             "\x48\x89\x5c\x24\x10\x55\x56\x57\x41\x54\x41\x55\x41\x56\x41\x57\x48\x8d\x6c\x24\xf0\x48\x81\xec\x10\x01\x00\x00\x0f\x29\xb4\x24",
             "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx");
-        MatchStart_Detour = new PLH::x64Detour(MatchStart_Addr, reinterpret_cast<uint64_t>(&hook_MatchStart),
-                                               reinterpret_cast<uint64_t*>(&orig_MatchStart));
-        MatchStart_Detour->hook();
-
-        const uint64_t UpdateBattleInput_Addr = sigscan::get().scan(
-            "\x0F\xB7\x41\x02\x44\x0F\xB7\xD2", "xxxxxxxx");
-        UpdateBattleInput_Detour = new PLH::x64Detour(UpdateBattleInput_Addr,
-                                                      reinterpret_cast<uint64_t>(&hook_UpdateBattleInput),
-                                                      reinterpret_cast<uint64_t*>(&orig_UpdateBattleInput));
-        UpdateBattleInput_Detour->hook();
-
-        const uint64_t UpdateSystem_Addr = sigscan::get().scan(
+        const auto UpdateBattleInput_Addr = find(STR("UpdateBattleInput"),
+            "\x0F\xB7\x41\x02\x44\x0F\xB7\xD2",
+            "xxxxxxxx");
+        const auto UpdateSystem_Addr = find(STR("UpdateSystem"),
             "\x48\x89\x5C\x24\x00\x48\x89\x74\x24\x00\x57\x48\x83\xEC\x00\x33\xDB\x48\x8B\xF1\x8B\xFB",
             "xxxx?xxxx?xxxx?xxxxxxx");
-        UpdateSystem_Detour = new PLH::x64Detour(UpdateSystem_Addr, reinterpret_cast<uint64_t>(&hook_UpdateSystem),
-                                                 reinterpret_cast<uint64_t*>(&orig_UpdateSystem));
-        UpdateSystem_Detour->hook();
-
-        const uint64_t UpdateReplay_Addr = sigscan::get().scan(
+        const auto UpdateReplay_Addr = find(STR("UpdateReplay"),
             "\x40\x53\x41\x56\x48\x83\xEC\x68\x45\x32\xF6",
             "xxxxxxxxxxx");
-        UpdateReplay_Detour = new PLH::x64Detour(UpdateReplay_Addr, reinterpret_cast<uint64_t>(&hook_UpdateReplay),
-                                                 reinterpret_cast<uint64_t*>(&orig_UpdateReplay));
-        UpdateReplay_Detour->hook();
-
-        const uint64_t UpdateOnPreTick_Addr = sigscan::get().scan(
+        const auto UpdateOnPreTick_Addr = find(STR("UpdateOnPreTick"),
             "\xE8\x00\x00\x00\x00\x33\xED\xC6\x86",
-            "x????xxxx") - 0x45;
-        UpdateOnPreTick_Detour = new PLH::x64Detour(UpdateOnPreTick_Addr, reinterpret_cast<uint64_t>(&hook_UpdateOnPreTick),
-                                                 reinterpret_cast<uint64_t*>(&orig_UpdateOnPreTick));
-        UpdateOnPreTick_Detour->hook();
-
-        const uintptr_t GetGameMode_Addr = sigscan::get().scan("\x0F\xB6\x81\xF0\x02\x00\x00\xC3", "xxxxxxxx");
-        orig_GetGameMode = reinterpret_cast<funcGetGameMode_t>(GetGameMode_Addr);
-
-        const uintptr_t GameKeyToRecFlag_Addr = sigscan::get().scan(
+            "x????xxxx");
+        const auto PreRollback_Addr = find(STR("PreRollback"),
+            "\x48\x89\x5C\x24\x18\x55\x41\x54\x41\x55\x41\x56\x41\x57\x48\x83\xEC\x20\x48\x8B\x05\x00\x00\x00\x00\x45\x33\xED\x48\x8B\xE9",
+            "xxxxxxxxxxxxxxxxxxxxx????xxxxxx");
+        const auto ClearRolledBackParticles_Addr = find(STR("ClearRolledBackParticles"),
+            "\x48\x89\x5C\x24\x08\x48\x89\x74\x24\x10\x48\x89\x7C\x24\x18\x55\x41\x54\x41\x55\x41\x56\x41\x57\x48\x8D\x6C\x24\xC9\x48\x81\xEC\x90\x00\x00\x00\x45\x33\xE4\xC7\x45\xCB\x01\x00\x00\x00\x4C\x8D\x71\x48",
+            "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx");
+        const auto ClearRolledBackPawns_Addr = find(STR("ClearRolledBackPawns"),
+            "\x48\x89\x5C\x24\x08\x48\x89\x74\x24\x10\x48\x89\x7C\x24\x18\x4C\x89\x64\x24\x20\x55\x41\x56\x41\x57\x48\x8D\x6C\x24\xB9\x48\x81\xEC\x90\x00\x00\x00\x45\x33\xE4\xC7\x45\xDB\x01\x00\x00\x00\x4C\x8D\xB9\x38\x01\x00\x00",
+            "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx");
+        const auto GetGameMode_Addr = find(STR("GetGameMode"),
+            "\x0F\xB6\x81\xF0\x02\x00\x00\xC3",
+            "xxxxxxxx");
+        const auto GameKeyToRecFlag_Addr = find(STR("GameKeyToRecFlag"),
             "\x89\x54\x24\x00\x89\x4C\x24\x00\x53\x55\x56\x57\x41\x54\x41\x55\x41\x56\x41\x57\x48\x83\xEC\x00\x8B\xFA",
             "xxx?xxx?xxxxxxxxxxxxxxx?xx");
-        orig_GameKeyToRecFlag = reinterpret_cast<funcGameKeyToRecFlag_t>(GameKeyToRecFlag_Addr);
-
-        const uintptr_t SaveBackup = sigscan::get().scan(
+        const auto SaveBackup_Addr = find(STR("SaveBackup"),
             "\x48\x89\x74\x24\x00\x57\x48\x83\xEC\x00\x8B\x41\x00\x48\x8B\xF9\xFF\xC0",
             "xxxx?xxxx?xx?xxxxx");
-        orig_SaveBackup = reinterpret_cast<funcSaveBackup_t>(SaveBackup);
-
-        const uintptr_t Rollback_Addr = sigscan::get().scan(
+        const auto Rollback_Addr = find(STR("Rollback"),
             "\x48\x89\x5C\x24\x00\x48\x89\x6C\x24\x00\x41\x56\x48\x83\xEC\x00\x8B\x81",
             "xxxx?xxxx?xxxxx?xx");
-        orig_Rollback = reinterpret_cast<funcRollback_t>(Rollback_Addr);
-
-        const uintptr_t GetReplayManager_Addr = sigscan::get().scan(
+        const auto GetReplayManager_Addr = find(STR("GetReplayManager"),
             "\x48\x8D\x05\x00\x00\x00\x00\xC3\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\x48\x63\xC1",
             "xxx????xxxxxxxxxxxx");
-        orig_GetReplayManager = reinterpret_cast<funcGetReplayManager_t>(GetReplayManager_Addr);
+        const auto SetKeyMappingToBattle_Addr = find(STR("SetKeyMappingToBattle"),
+            "\x48\x81\xEC\xC8\x00\x00\x00\x48\x8B\x05\x00\x00\x00\x00\x48\x33\xC4\x48\x89\x84\x24\x98\x00\x00\x00\x80\x3D\x00\x00\x00\x00\x00\x74",
+            "xxxxxxxxxx????xxxxxxxxxxxxx????xx");
+        const auto SetKeyMappingToMenu_Addr = find(STR("SetKeyMappingToMenu"),
+            "\x48\x81\xEC\xB8\x00\x00\x00\x48\x8B\x05\x00\x00\x00\x00\x48\x33\xC4\x48\x89\x84\x24\x80\x00\x00\x00\x80\x3D\x00\x00\x00\x00\x00\x75",
+            "xxxxxxxxxx????xxxxxxxxxxxxx????xx");
+        const auto HUDVtable_Addr = find(STR("AHUD vtable"),
+            "\x48\x8D\x05\x00\x00\x00\x00\xC6\x83\x18\x03", "xxx????xxxx");
+        const auto CameraVtable_Addr = find(STR("APlayerCameraManager vtable"),
+            "\x48\x8D\x05\x00\x00\x00\x00\x48\x89\x07\x48\x8D\x8F\x00\x00\x00\x00\xC7\x87\x00\x00\x00\x00\xFF\xFF\xFF\xFF",
+            "xxx????xxxxxx????xx????xxxx");
 
-        const uintptr_t GetNowKeyMappingBattle_Addr = sigscan::get().scan(
-            "\xE8\x00\x00\x00\x00\x84\xC0\x75\x00\xE8\x00\x00\x00\x00\x84\xC0\x75\x00\x48\x8B\xCF\x48\x8D\x14\x5B\x48\x03\x0D\x00\x00\x00\x00\x0F\xB6\x8C\xD1",
-            "x????xxx?x????xxx?xxxxxxxxxx????xxxx");
-        orig_GetNowKeyMappingBattle = *reinterpret_cast<uint32_t*>(GetNowKeyMappingBattle_Addr + 0x1) + GetNowKeyMappingBattle_Addr + 0x5;
+        bool asw_ok = true;
+        try
+        {
+            ASWInitFunctions();
+        }
+        catch (const std::exception&)
+        {
+            asw_ok = false;
+        }
+
+        if (!resolver.success() || !asw_ok)
+        {
+            Output::send<LogLevel::Error>(
+                STR("[Strive Frame Data] This version of the game is not supported, the mod will stay disabled\n"));
+            return;
+        }
+
+        orig_GetGameMode = reinterpret_cast<funcGetGameMode_t>(GetGameMode_Addr);
+        orig_GameKeyToRecFlag = reinterpret_cast<funcGameKeyToRecFlag_t>(GameKeyToRecFlag_Addr);
+        orig_SaveBackup = reinterpret_cast<funcSaveBackup_t>(SaveBackup_Addr);
+        orig_Rollback = reinterpret_cast<funcRollback_t>(Rollback_Addr);
+        orig_ClearRolledBackParticles = reinterpret_cast<funcClearRolledBack_t>(ClearRolledBackParticles_Addr);
+        orig_ClearRolledBackPawns = reinterpret_cast<funcClearRolledBack_t>(ClearRolledBackPawns_Addr);
+        orig_GetReplayManager = reinterpret_cast<funcGetReplayManager_t>(GetReplayManager_Addr);
+        orig_SetKeyMappingToBattle = reinterpret_cast<funcSetKeyMapping_t>(SetKeyMappingToBattle_Addr);
+        // cmp byte ptr [rip + offset], 0
+        is_battle_key_mapping = reinterpret_cast<const bool*>(
+            SetKeyMappingToBattle_Addr + 0x20 + *reinterpret_cast<const int32_t*>(SetKeyMappingToBattle_Addr + 0x1B));
 
         replay_manager.setManager(reinterpret_cast<ReplayManager_Internal*>(orig_GetReplayManager() - 0x8));
+        tracker.setVtables(HUDVtable_Addr, CameraVtable_Addr);
 
-        ASWInitFunctions();
+        hook(UpdateBattle_Addr, &hook_UpdateBattle, &orig_UpdateBattle);
+        hook(MatchStart_Addr, &hook_MatchStart, &orig_MatchStart);
+        hook(UpdateBattleInput_Addr, &hook_UpdateBattleInput, &orig_UpdateBattleInput);
+        hook(UpdateSystem_Addr, &hook_UpdateSystem, &orig_UpdateSystem);
+        hook(UpdateReplay_Addr, &hook_UpdateReplay, &orig_UpdateReplay);
+        hook(UpdateOnPreTick_Addr - 0x45, &hook_UpdateOnPreTick, &orig_UpdateOnPreTick);
+        hook(PreRollback_Addr, &hook_PreRollback, &orig_PreRollback);
+        hook(SetKeyMappingToMenu_Addr, &hook_SetKeyMappingToMenu, &orig_SetKeyMappingToMenu);
+
         //    bbscript::BBSInitializeFunctions();
         keybindings.loadButtons();
     }

@@ -1,5 +1,6 @@
 #include "menu.h"
 #include <fstream>
+#include <iterator>
 #include <string>
 
 class RedInputChecker {
@@ -99,10 +100,6 @@ namespace Settings {
       OptionData{L"Show Dash:", 2, {L"<  Disabled  >", L"<  Enabled   >"}},
       "show_dash",
       0};
-  SettingsEntry PAUSE_TYPE = SettingsEntry{
-      OptionData{L"Pause Type: ", 2, {L"<   Default   >", L"<     WIP     >"}},
-      "pause_type",
-      0};
   SettingsEntry DELAY_AMOUNT = SettingsEntry{
       OptionData{L"Delay Frames: ", 4, {L"<     0ms     >", L"<     20ms    >", L"<     30ms    >", L"<     60ms    >"}},
       "delay_amount",
@@ -113,7 +110,24 @@ namespace Settings {
       0
   };
 
-  std::array<SettingsEntry *, 9> settings = {
+  SettingsEntry LOAD_DELAY = SettingsEntry{
+      OptionData{L"Load State Delay: ", 5, {L"<     None    >", L"<     0.5s    >", L"<      1s     >", L"<      2s     >", L"<      3s     >"}},
+      "load_delay",
+      0
+  };
+
+  SettingsEntry SAVE_STATES = SettingsEntry{
+      OptionData{L"Save States: ", 2, {L"<  Disabled  >", L"<  Enabled   >"}},
+      "save_states",
+      1
+  };
+  SettingsEntry TAKEOVER = SettingsEntry{
+      OptionData{L"Replay Takeover: ", 2, {L"<  Disabled  >", L"<  Enabled   >"}},
+      "takeover",
+      1
+  };
+
+  std::array<SettingsEntry *, 11> settings = {
       &FRAMEBAR,
       &HITBOXES,
       &FADE,
@@ -121,9 +135,11 @@ namespace Settings {
       //      &SHOW_CANCEL,
       &COLOR_SCHEME,
       &SHOW_DASH_FRAMES,
-      &PAUSE_TYPE,
       &DELAY_AMOUNT,
       &CROSSUP_ENABABLED,
+      &SAVE_STATES,
+      &TAKEOVER,
+      &LOAD_DELAY,
   };
 
   const std::filesystem::path WORKING_DIRECTORY = UE4SSProgram::get_program().get_working_directory();
@@ -171,6 +187,7 @@ namespace Settings {
         continue;
       }
 
+      if (val < 0 || val >= settings[index]->display.count) continue;
       settings[index]->value = val;
     }
 
@@ -232,8 +249,30 @@ namespace {
   double OPTION_LEFT = MENU_LEFT + MENU_PADDING;
   double VALUE_LEFT = OPTION_LEFT + TITLE_WIDTH + COL_SPACING;
 
+  // Shown next to the menu. The keys themselves are set in dllmain.cpp.
+  constexpr const wchar_t *KEY_GUIDE[] = {
+      L"F1   Frame bar on/off",
+      L"F2   Hitboxes on/off",
+      L"F3   Pause / unpause",
+      L"F4   Next frame (paused)",
+      L"F5   This menu",
+      L"F6   Save state",
+      L"F7   Control P1 (replay)",
+      L"F8   Control P2 (replay)",
+      L"F9   Load state",
+      L"Arrows   Change options",
+  };
+  // Same text size and row spacing as the options
+  constexpr double GUIDE_TEXT_SCALE = 2.0;
+  constexpr double GUIDE_LINE_HEIGHT = OPTION_HEIGHT + OPTION_SPACING;
+  constexpr double GUIDE_WIDTH = 26 * 24 + 2 * MENU_PADDING;
+  constexpr double GUIDE_HEIGHT = 2 * MENU_PADDING + std::size(KEY_GUIDE) * GUIDE_LINE_HEIGHT - OPTION_SPACING;
+  double GUIDE_LEFT = MENU_LEFT + MENU_WIDTH + COL_SPACING;
+
   FLinearColor background_color{0.2f, 0.2f, 0.2f, 0.8f};
   FLinearColor cursor_color{0.5f, 0.0f, 0.0f, 1.0f};
+  // Darker than the menu, as it sits over the game's own training display
+  FLinearColor guide_color{0.05f, 0.05f, 0.05f, 0.95f};
 
   static const Palette color_palettes[] = {
       Palette{// SF6
@@ -357,6 +396,12 @@ void ModMenu::draw() {
     tool.drawOutlinedText(OPTION_LEFT, top, FString(relevant.title), 2.0);
     tool.drawOutlinedText(VALUE_LEFT, top, FString(relevant.values[Settings::settings[idx]->value]), 2.0);
   }
+
+  tool.drawRect(GUIDE_LEFT, MENU_TOP, GUIDE_WIDTH, GUIDE_HEIGHT, guide_color);
+  for (size_t idx = 0; idx < std::size(KEY_GUIDE); idx++) {
+    double top = MENU_TOP + MENU_PADDING + idx * GUIDE_LINE_HEIGHT;
+    tool.drawOutlinedText(GUIDE_LEFT + MENU_PADDING, top, FString(KEY_GUIDE[idx]), GUIDE_TEXT_SCALE);
+  }
 }
 
 bool ModMenu::barEnabled() const { return Settings::FRAMEBAR.value; }
@@ -366,10 +411,14 @@ bool ModMenu::delimEnabled() const { return Settings::DELIM.value; }
 bool ModMenu::cancelEnabled() const { return Settings::SHOW_CANCEL.value; }
 bool ModMenu::dashEnabled() const { return Settings::SHOW_DASH_FRAMES.value; }
 bool ModMenu::crossupEnabled() const { return Settings::CROSSUP_ENABABLED.value; }
-int ModMenu::pauseType() const { return Settings::PAUSE_TYPE.value; }
+bool ModMenu::saveStatesEnabled() const { return Settings::SAVE_STATES.value; }
+bool ModMenu::takeoverEnabled() const { return Settings::TAKEOVER.value; }
 
 const int delayAmounts [4] = {0, 20, 30, 60};
 int ModMenu::delayAmount() const { return delayAmounts[Settings::DELAY_AMOUNT.value]; }
+
+const int loadDelayAmounts[5] = {0, 30, 60, 120, 180};
+int ModMenu::loadDelayFrames() const { return loadDelayAmounts[Settings::LOAD_DELAY.value]; }
 
 CurrentOptions ModMenu::getScheme() const {
   return CurrentOptions{color_palettes[Settings::COLOR_SCHEME.value], fadeEnabled(), delimEnabled(), cancelEnabled(), crossupEnabled()};
